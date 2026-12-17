@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>BP Prompter</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;background:#111;color:#fff;font-family:system-ui,sans-serif}
+button{font:600 16px system-ui,sans-serif;border:0;border-radius:999px;padding:12px 18px;background:#333;color:#fff;cursor:pointer}
+button.main{background:#ffd23f;color:#111}
+button.rec{background:#e5383b}
+button:disabled{opacity:.4}
+#setup{max-width:640px;margin:0 auto;padding:calc(20px + env(safe-area-inset-top)) 16px 24px;display:flex;flex-direction:column;gap:14px;height:100%}
+h1{margin:0;font-size:24px}
+textarea{flex:1;min-height:200px;width:100%;border-radius:14px;border:1px solid #444;background:#1c1c1c;color:#fff;padding:14px;font:18px/1.5 system-ui,sans-serif}
+#msg{color:#ffb4a2;margin:0}
+#studio{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
+#stage{position:relative;overflow:hidden;width:min(100vw,calc(100dvh * 9 / 16));height:min(100dvh,calc(100vw * 16 / 9))}
+#cam{width:100%;height:100%;object-fit:cover}
+#cam.mirror{transform:scaleX(-1)}
+#prompter{position:absolute;top:0;left:0;right:0;height:42%;overflow:hidden;background:linear-gradient(rgba(0,0,0,.7) 75%,transparent);touch-action:none;cursor:grab}
+#text{position:absolute;left:0;right:0;top:0;padding:0 18px;text-align:center;font-weight:700;line-height:1.35;white-space:pre-wrap;text-shadow:0 1px 4px #000;will-change:transform}
+#count{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:120px;font-weight:800;pointer-events:none;text-shadow:0 2px 12px #000}
+#timer{position:absolute;right:10px;top:calc(42% + 4px);background:#e5383b;border-radius:8px;padding:3px 8px;font-weight:700}
+#controls{position:absolute;left:0;right:0;bottom:0;padding:12px 12px calc(14px + env(safe-area-inset-bottom));background:linear-gradient(transparent,rgba(0,0,0,.85));display:flex;flex-direction:column;gap:8px}
+.slider{display:flex;align-items:center;gap:10px;font-size:13px}
+.slider span{width:92px}
+.slider input{flex:1;accent-color:#ffd23f}
+.row{display:flex;justify-content:center;gap:8px;flex-wrap:wrap}
+#review{position:fixed;inset:0;background:#111;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:20px}
+#playback{max-width:100%;max-height:70dvh;border-radius:14px}
+</style>
+</head>
+<body>
+<section id="setup">
+  <h1>BP Prompter 🎬</h1>
+  <textarea id="script" placeholder="Paste your reel script here..."></textarea>
+  <p id="msg"></p>
+  <button class="main" id="open">Open camera</button>
+</section>
+
+<section id="studio" hidden>
+  <div id="stage">
+    <video id="cam" autoplay muted playsinline></video>
+    <div id="prompter"><div id="text"></div></div>
+    <div id="count"></div>
+    <div id="timer" hidden>0:00</div>
+    <div id="controls">
+      <label class="slider"><span>Speed <b id="wpmOut"></b></span><input type="range" id="wpm" min="60" max="240" step="5" value="140"></label>
+      <label class="slider"><span>Text size</span><input type="range" id="size" min="18" max="52" value="28"></label>
+      <div class="row">
+        <button id="back">✏️ Script</button>
+        <button id="flip">🔄 Camera</button>
+        <button id="top">⏮ Top</button>
+        <button class="rec" id="record">● Record</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="review" hidden>
+  <video id="playback" controls playsinline></video>
+  <div class="row">
+    <button class="main" id="save">⬇️ Save video</button>
+    <button id="again">🔁 Record again</button>
+  </div>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const cam = $('cam'), text = $('text'), prompter = $('prompter');
+let stream, facing = 'user', recorder, chunks = [], file, canvasTimer, clockTimer, countTimer, wakeLock;
+let offset = 0, running = false, last = 0;
+
+const store = {
+  get(k){ try { return localStorage.getItem(k); } catch { return null; } },
+  set(k,v){ try { localStorage.setItem(k,v); } catch {} }
+};
+for (const id of ['script','wpm','size']) {
+  const saved = store.get('prompter-' + id);
+  if (saved !== null) $(id).value = saved;
+  $(id).addEventListener('input', () => { store.set('prompter-' + id, $(id).value); look(); });
+}
+function look(){
+  text.style.fontSize = $('size').value + 'px';
+  $('wpmOut').textContent = $('wpm').value;
+}
+function place(){
+  const start = prompter.clientHeight * 0.25;
+  offset = Math.max(0, Math.min(offset, text.offsetHeight));
+  text.style.transform = `translateY(${start - offset}px)`;
+}
+// Speed is in words per minute: scroll the whole text in (words / wpm) minutes.
+function tick(now){
+  const dt = Math.min((now - last) / 1000, 0.1); last = now;
+  if (running) {
+    const words = text.textContent.trim().split(/\s+/).length;
+    offset += text.offsetHeight / (words / $('wpm').value * 60) * dt;
+  }
+  if (!$('studio').hidden) place();
+  requestAnimationFrame(tick);
+}
+
+async function startCamera(){
+  stopCamera();
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: {ideal: 1920}, height: {ideal: 1080}, frameRate: {ideal: 30} },
+    audio: { echoCancellation: true, noiseSuppression: true }
+  });
+  cam.srcObject = stream;
+  cam.classList.toggle('mirror', facing === 'user');   // preview only, the saved video is not mirrored
+  await cam.play();
+}
+function stopCamera(){ stream?.getTracks().forEach(t => t.stop()); }
+
+$('open').onclick = async () => {
+  if (!$('script').value.trim()) return $('msg').textContent = 'Paste a script first.';
+  $('msg').textContent = '';
+  text.textContent = $('script').value.trim();
+  $('setup').hidden = true; $('studio').hidden = false;
+  offset = 0; look();
+  try {
+    await startCamera();
+    wakeLock = await navigator.wakeLock?.request('screen').catch(() => null);
+  } catch (e) {
+    showSetup(e.name === 'NotAllowedError'
+      ? 'Camera or mic is blocked. Allow both for this site in your browser settings, then try again.'
+      : 'Could not start the camera (' + e.name + '). Open this page in Safari or Chrome using its https:// link.');
+  }
+};
+function showSetup(message = ''){
+  cancel(); stopCamera(); wakeLock?.release();
+  $('studio').hidden = true; $('review').hidden = true; $('setup').hidden = false;
+  $('msg').textContent = message;
+}
+$('back').onclick = () => showSetup();
+$('flip').onclick = async () => {
+  facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCamera(); } catch { facing = 'user'; await startCamera(); }
+};
+$('top').onclick = () => { offset = 0; };
+
+// Tap the text to pause or play. Drag it to move up or down.
+let drag;
+prompter.onpointerdown = e => { drag = {y: e.clientY, offset, moved: false}; prompter.setPointerCapture(e.pointerId); };
+prompter.onpointermove = e => {
+  if (!drag) return;
+  if (Math.abs(e.clientY - drag.y) > 8) drag.moved = true;
+  if (drag.moved) offset = drag.offset + drag.y - e.clientY;
+};
+prompter.onpointerup = () => { if (drag && !drag.moved) running = !running; drag = null; };
+
+// If the camera is not already 9:16 (most laptop webcams), crop it to vertical while recording.
+function verticalStream(){
+  const w = cam.videoWidth, h = cam.videoHeight;
+  if (w / h < 0.6) return stream;
+  const c = document.createElement('canvas');
+  const cw = Math.min(w, h * 9 / 16), ch = cw * 16 / 9;
+  c.width = Math.round(cw / 2) * 2; c.height = Math.round(ch / 2) * 2;
+  const g = c.getContext('2d');
+  const draw = () => g.drawImage(cam, (w - cw) / 2, (h - ch) / 2, cw, ch, 0, 0, c.width, c.height);
+  draw();
+  canvasTimer = setInterval(draw, 1000 / 30);
+  return new MediaStream([...c.captureStream(30).getVideoTracks(), ...stream.getAudioTracks()]);
+}
+
+function busy(on){ for (const id of ['back','flip']) $(id).disabled = on; $('record').textContent = on ? '■ Stop' : '● Record'; }
+function cancel(){
+  clearInterval(countTimer); countTimer = null;
+  $('count').textContent = ''; running = false;
+  if (recorder?.state === 'recording') { recorder.onstop = null; recorder.stop(); }
+  clearInterval(canvasTimer); clearInterval(clockTimer);
+  $('timer').hidden = true; busy(false);
+}
+
+$('record').onclick = () => {
+  if (recorder?.state === 'recording') { running = false; recorder.stop(); return; }
+  if (countTimer) return cancel();
+  if (!cam.videoWidth) return;
+  offset = 0; running = false; busy(true);
+  let n = 3; $('count').textContent = n;
+  countTimer = setInterval(() => {
+    if (--n) return $('count').textContent = n;
+    clearInterval(countTimer); countTimer = null; $('count').textContent = '';
+    begin();
+  }, 1000);
+};
+
+function begin(){
+  const type = ['video/mp4;codecs=avc1.64002A,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm']
+    .find(t => MediaRecorder.isTypeSupported(t));
+  chunks = [];
+  recorder = new MediaRecorder(verticalStream(), {mimeType: type, videoBitsPerSecond: 8_000_000});
+  recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+  recorder.onstop = finish;
+  recorder.start(1000);
+  running = true;
+  const started = Date.now();
+  $('timer').textContent = '0:00'; $('timer').hidden = false;
+  clockTimer = setInterval(() => {
+    const s = Math.floor((Date.now() - started) / 1000);
+    $('timer').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }, 500);
+}
+
+function finish(){
+  clearInterval(canvasTimer); clearInterval(clockTimer); $('timer').hidden = true; busy(false);
+  const mime = recorder.mimeType.split(';')[0] || 'video/mp4';
+  const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+  file = new File(chunks, `reel-${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.${ext}`, {type: mime});
+  URL.revokeObjectURL($('playback').src);
+  $('playback').src = URL.createObjectURL(file);
+  $('review').hidden = false;
+}
+
+$('save').onclick = async () => {
+  // Phones: share sheet (choose "Save Video"). Computers: normal download.
+  if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({files: [file]})) {
+    try { await navigator.share({files: [file]}); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = $('playback').src; a.download = file.name; a.click();
+};
+$('again').onclick = () => { $('playback').pause(); $('review').hidden = true; offset = 0; };
+
+document.addEventListener('keydown', e => {
+  if ($('studio').hidden || !$('review').hidden) return;
+  if (e.code === 'Space') { e.preventDefault(); document.activeElement.blur(); running = !running; }
+  if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+    e.preventDefault();
+    $('wpm').value = +$('wpm').value + (e.code === 'ArrowUp' ? 5 : -5);
+    $('wpm').dispatchEvent(new Event('input'));
+  }
+  if (e.code === 'KeyR') $('record').click();
+});
+
+look(); requestAnimationFrame(tick);
+</script>
+</body>
+</html>
