@@ -24,6 +24,7 @@ textarea{flex:1;min-height:200px;width:100%;border-radius:14px;border:1px solid 
 #prompter{position:absolute;top:0;left:0;right:0;height:42%;overflow:hidden;background:linear-gradient(rgba(0,0,0,.7) 75%,transparent);touch-action:none;cursor:grab}
 #text{position:absolute;left:0;right:0;top:0;padding:0 18px;text-align:center;font-weight:700;line-height:1.35;white-space:pre-wrap;text-shadow:0 1px 4px #000;will-change:transform}
 #count{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:120px;font-weight:800;pointer-events:none;text-shadow:0 2px 12px #000}
+#res{position:absolute;left:10px;top:calc(42% + 4px);background:rgba(0,0,0,.6);border-radius:8px;padding:3px 8px;font-size:13px}
 #timer{position:absolute;right:10px;top:calc(42% + 4px);background:#e5383b;border-radius:8px;padding:3px 8px;font-weight:700}
 #controls{position:absolute;left:0;right:0;bottom:0;padding:12px 12px calc(14px + env(safe-area-inset-bottom));background:linear-gradient(transparent,rgba(0,0,0,.85));display:flex;flex-direction:column;gap:8px}
 .slider{display:flex;align-items:center;gap:10px;font-size:13px}
@@ -47,6 +48,7 @@ textarea{flex:1;min-height:200px;width:100%;border-radius:14px;border:1px solid 
     <video id="cam" autoplay muted playsinline></video>
     <div id="prompter"><div id="text"></div></div>
     <div id="count"></div>
+    <div id="res"></div>
     <div id="timer" hidden>0:00</div>
     <div id="controls">
       <label class="slider"><span>Speed <b id="wpmOut"></b></span><input type="range" id="wpm" min="60" max="240" step="5" value="140"></label>
@@ -55,6 +57,7 @@ textarea{flex:1;min-height:200px;width:100%;border-radius:14px;border:1px solid 
         <button id="back">✏️ Script</button>
         <button id="flip">🔄 Camera</button>
         <button id="top">⏮ Top</button>
+        <button id="quality"></button>
         <button class="rec" id="record">● Record</button>
       </div>
     </div>
@@ -63,6 +66,7 @@ textarea{flex:1;min-height:200px;width:100%;border-radius:14px;border:1px solid 
 
 <section id="review" hidden>
   <video id="playback" controls playsinline></video>
+  <div id="info"></div>
   <div class="row">
     <button class="main" id="save">⬇️ Save video</button>
     <button id="again">🔁 Record again</button>
@@ -107,13 +111,27 @@ function tick(now){
 async function startCamera(){
   stopCamera();
   stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: facing, width: {ideal: 1920}, height: {ideal: 1080}, frameRate: {ideal: 30} },
+    video: { facingMode: facing, width: {ideal: hi() ? 3840 : 1920}, height: {ideal: hi() ? 2160 : 1080}, frameRate: {ideal: 30} },
     audio: { echoCancellation: true, noiseSuppression: true }
   });
   cam.srcObject = stream;
   cam.classList.toggle('mirror', facing === 'user');   // preview only, the saved video is not mirrored
   await cam.play();
 }
+const hi = () => store.get('prompter-quality') !== 'hd';   // 4K unless you pick HD
+// Show what the camera really delivers, which can be lower than what we ask for.
+function label(){
+  $('quality').textContent = hi() ? 'Quality: 4K' : 'Quality: HD';
+  $('res').textContent = cam.videoWidth ? `Camera: ${cam.videoWidth}×${cam.videoHeight}` : '';
+}
+cam.addEventListener('resize', label);
+$('quality').onclick = async () => {
+  const before = hi() ? '4k' : 'hd';
+  store.set('prompter-quality', hi() ? 'hd' : '4k'); label();
+  try { await startCamera(); }
+  catch { store.set('prompter-quality', before); await startCamera(); }
+  label();
+};
 function stopCamera(){ stream?.getTracks().forEach(t => t.stop()); }
 
 $('open').onclick = async () => {
@@ -167,7 +185,7 @@ function verticalStream(){
   return new MediaStream([...c.captureStream(30).getVideoTracks(), ...stream.getAudioTracks()]);
 }
 
-function busy(on){ for (const id of ['back','flip']) $(id).disabled = on; $('record').textContent = on ? '■ Stop' : '● Record'; }
+function busy(on){ for (const id of ['back','flip','quality']) $(id).disabled = on; $('record').textContent = on ? '■ Stop' : '● Record'; }
 function cancel(){
   clearInterval(countTimer); countTimer = null;
   $('count').textContent = ''; running = false;
@@ -190,10 +208,10 @@ $('record').onclick = () => {
 };
 
 function begin(){
-  const type = ['video/mp4;codecs=avc1.64002A,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm']
+  const type = ['video/mp4;codecs=avc1.640033,mp4a.40.2','video/mp4;codecs=avc1.64002A,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm']
     .find(t => MediaRecorder.isTypeSupported(t));
   chunks = [];
-  recorder = new MediaRecorder(verticalStream(), {mimeType: type, videoBitsPerSecond: 8_000_000});
+  recorder = new MediaRecorder(verticalStream(), {mimeType: type, videoBitsPerSecond: hi() ? 45_000_000 : 20_000_000, audioBitsPerSecond: 192_000});
   recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
   recorder.onstop = finish;
   recorder.start(1000);
@@ -215,6 +233,10 @@ function finish(){
   $('playback').src = URL.createObjectURL(file);
   $('review').hidden = false;
 }
+// Show the size that was really recorded.
+$('playback').onloadedmetadata = () => {
+  $('info').textContent = `Recorded at ${$('playback').videoWidth}×${$('playback').videoHeight}, ${(file.size / 1e6).toFixed(1)} MB`;
+};
 
 $('save').onclick = async () => {
   // Phones: share sheet (choose "Save Video"). Computers: normal download.
@@ -238,7 +260,7 @@ document.addEventListener('keydown', e => {
   if (e.code === 'KeyR') $('record').click();
 });
 
-look(); requestAnimationFrame(tick);
+look(); label(); requestAnimationFrame(tick);
 </script>
 </body>
 </html>
